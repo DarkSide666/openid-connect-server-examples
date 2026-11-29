@@ -19,7 +19,7 @@ The probe checks:
 2. The token endpoint rejects deliberately incorrect client credentials.
 3. The token endpoint rejects an unknown authorization code.
 4. The token endpoint rejects a missing authorization code.
-5. The token endpoint rejects the unsupported refresh-token grant.
+5. The token endpoint rejects an invalid refresh token for its supported refresh-token grant.
 6. UserInfo rejects a request without a Bearer token.
 7. UserInfo rejects a malformed/unknown Bearer token.
 
