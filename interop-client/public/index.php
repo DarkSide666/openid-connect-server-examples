@@ -115,7 +115,7 @@ try {
     }
 
     if ($path === '/logout') {
-        unset($_SESSION['oidc_refresh_token'], $_SESSION['refresh_csrf_token']);
+        unset($_SESSION['oidc_refresh_token'], $_SESSION['oidc_previous_refresh_token'], $_SESSION['refresh_csrf_token']);
         $idToken = $_SESSION['oidc_id_token'] ?? null;
         if (!is_string($idToken) || $idToken === '') {
             $respond('Already signed out', '<p>No OpenID Provider session is stored in this RP session.</p><p><a href="/">Return to the test client</a></p>');
@@ -164,7 +164,12 @@ try {
         if (!is_string($submittedCsrf) || !is_string($expectedCsrf) || !hash_equals($expectedCsrf, $submittedCsrf)) {
             $respond('Invalid request', '<p>The refresh request could not be verified.</p>', 400);
         }
-        $refreshToken = $_SESSION['oidc_refresh_token'] ?? null;
+        $requestedTokenKind = $_POST['token_kind'] ?? 'current';
+        $tokenKind = is_string($requestedTokenKind) && in_array($requestedTokenKind, ['previous', 'confirm'], true)
+            ? $requestedTokenKind
+            : 'current';
+        $tokenKey = $tokenKind === 'previous' ? 'oidc_previous_refresh_token' : 'oidc_refresh_token';
+        $refreshToken = $_SESSION[$tokenKey] ?? null;
         if (!is_string($refreshToken) || $refreshToken === '') {
             $respond('No refresh token', '<p>Complete an OIDC login with offline_access consent first.</p><p><a href="/">Return</a></p>', 400);
         }
@@ -218,7 +223,7 @@ try {
             throw new RuntimeException('Refresh request failed with cURL error ' . $curlErrorNumber . '.');
         }
         if ($responseCode >= 300 && $responseCode < 400) {
-            unset($_SESSION['oidc_refresh_token'], $_SESSION['refresh_csrf_token']);
+            unset($_SESSION['oidc_refresh_token'], $_SESSION['oidc_previous_refresh_token'], $_SESSION['refresh_csrf_token']);
             $safeLocation = 'not provided';
             if (is_string($redirectLocation)) {
                 $locationParts = parse_url($redirectLocation);
@@ -233,7 +238,20 @@ try {
         }
         $tokenResponse = json_decode($responseBody);
         if (is_object($tokenResponse) && is_string($tokenResponse->error ?? null)) {
-            unset($_SESSION['oidc_refresh_token'], $_SESSION['refresh_csrf_token']);
+            if ($responseCode === 400 && $tokenResponse->error === 'invalid_grant' && $tokenKind === 'previous') {
+                unset($_SESSION['oidc_previous_refresh_token']);
+                $_SESSION['refresh_reuse_result'] = 'rejected';
+                $_SESSION['refresh_csrf_token'] = bin2hex(random_bytes(32));
+                header('Location: /', true, 303);
+                exit;
+            }
+            if ($responseCode === 400 && $tokenResponse->error === 'invalid_grant' && $tokenKind === 'confirm') {
+                unset($_SESSION['oidc_refresh_token'], $_SESSION['oidc_previous_refresh_token'], $_SESSION['refresh_csrf_token']);
+                $_SESSION['refresh_reuse_result'] = 'family_revoked';
+                header('Location: /', true, 303);
+                exit;
+            }
+            unset($_SESSION['oidc_refresh_token'], $_SESSION['oidc_previous_refresh_token'], $_SESSION['refresh_csrf_token']);
             $errorDescription = is_string($tokenResponse->error_description ?? null)
                 ? ': ' . $tokenResponse->error_description
                 : '';
@@ -244,7 +262,7 @@ try {
         $replacementRefreshToken = is_object($tokenResponse) ? ($tokenResponse->refresh_token ?? null) : null;
         $accessToken = is_object($tokenResponse) ? ($tokenResponse->access_token ?? null) : null;
         if (!is_string($replacementRefreshToken) || $replacementRefreshToken === '' || !is_string($accessToken) || $accessToken === '') {
-            unset($_SESSION['oidc_refresh_token'], $_SESSION['refresh_csrf_token']);
+            unset($_SESSION['oidc_refresh_token'], $_SESSION['oidc_previous_refresh_token'], $_SESSION['refresh_csrf_token']);
             $missingFields = [];
             if (!is_string($accessToken) || $accessToken === '') {
                 $missingFields[] = 'access_token';
@@ -278,12 +296,24 @@ try {
                 . '. Sign in again before another attempt.');
         }
 
-        $_SESSION['oidc_refresh_token'] = $replacementRefreshToken;
+        if ($tokenKind === 'previous' || $tokenKind === 'confirm') {
+            $_SESSION['oidc_refresh_token'] = $replacementRefreshToken;
+            unset($_SESSION['oidc_previous_refresh_token']);
+            $_SESSION['refresh_reuse_result'] = $tokenKind === 'previous' ? 'accepted' : 'not_revoked';
+        } else {
+            $refreshTokenRotated = !hash_equals($refreshToken, $replacementRefreshToken);
+            if ($refreshTokenRotated) {
+                $_SESSION['oidc_previous_refresh_token'] = $refreshToken;
+            } else {
+                unset($_SESSION['oidc_previous_refresh_token']);
+            }
+            $_SESSION['oidc_refresh_token'] = $replacementRefreshToken;
+            $_SESSION['refresh_result'] = [
+                'access_token_received' => true,
+                'refresh_token_rotated' => $refreshTokenRotated,
+            ];
+        }
         $_SESSION['refresh_csrf_token'] = bin2hex(random_bytes(32));
-        $_SESSION['refresh_result'] = [
-            'access_token_received' => true,
-            'refresh_token_rotated' => !hash_equals($refreshToken, $replacementRefreshToken),
-        ];
         header('Location: /', true, 303);
         exit;
     }
@@ -357,13 +387,14 @@ try {
         $refreshToken = $oidc->getRefreshToken();
         $refreshForm = '';
         if (is_string($refreshToken) && $refreshToken !== '') {
+            unset($_SESSION['oidc_previous_refresh_token']);
             $_SESSION['oidc_refresh_token'] = $refreshToken;
             $csrfToken = bin2hex(random_bytes(32));
             $_SESSION['refresh_csrf_token'] = $csrfToken;
             $refreshForm = '<form method="post" action="/refresh"><input type="hidden" name="csrf_token" value="'
-                . $escape($csrfToken) . '"><button type="submit">Redeem refresh token</button></form>';
+                . $escape($csrfToken) . '"><input type="hidden" name="token_kind" value="current"><button type="submit">Redeem refresh token</button></form>';
         } else {
-            unset($_SESSION['oidc_refresh_token'], $_SESSION['refresh_csrf_token']);
+            unset($_SESSION['oidc_refresh_token'], $_SESSION['oidc_previous_refresh_token'], $_SESSION['refresh_csrf_token']);
         }
         $json = json_encode($result, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
         $respond('OIDC interoperability successful', '<p>The independent relying-party library completed the Authorization Code flow, validated the ID Token signature and claims, and retrieved matching UserInfo.</p><pre>' . $escape($json) . '</pre>' . $refreshForm . '<p><a href="/logout">Clear client session</a></p>');
@@ -388,6 +419,15 @@ try {
         ? '<p>Refresh token redeemed. Access token received: <strong>yes</strong>; refresh token rotated: <strong>'
             . (!empty($refreshResult['refresh_token_rotated']) ? 'yes' : 'no') . '</strong>.</p>'
         : '';
+    $reuseResult = $_SESSION['refresh_reuse_result'] ?? null;
+    unset($_SESSION['refresh_reuse_result']);
+    $reuseStatus = match ($reuseResult) {
+        'rejected' => '<p>Spent refresh token was rejected with invalid_grant. Confirm the replacement token is also rejected to verify family revocation.</p>',
+        'family_revoked' => '<p>Refresh-token reuse was rejected, and the replacement token was also rejected. Family revocation confirmed.</p>',
+        'accepted' => '<p><strong>Failure:</strong> the provider accepted a spent refresh token.</p>',
+        'not_revoked' => '<p><strong>Failure:</strong> the replacement token remained valid after refresh-token reuse.</p>',
+        default => '',
+    };
     $refreshForm = '';
     if (!$remotelySignedOut && is_string($_SESSION['oidc_refresh_token'] ?? null)) {
         $csrfToken = $_SESSION['refresh_csrf_token'] ?? null;
@@ -396,13 +436,22 @@ try {
             $_SESSION['refresh_csrf_token'] = $csrfToken;
         }
         $refreshForm = '<form method="post" action="/refresh"><input type="hidden" name="csrf_token" value="'
-            . $escape($csrfToken) . '"><button type="submit">Redeem refresh token</button></form>';
+            . $escape($csrfToken) . '"><input type="hidden" name="token_kind" value="current"><button type="submit">Redeem refresh token</button></form>';
+        if (is_string($_SESSION['oidc_previous_refresh_token'] ?? null)) {
+            $refreshForm .= '<form method="post" action="/refresh"><input type="hidden" name="csrf_token" value="'
+                . $escape($csrfToken) . '"><input type="hidden" name="token_kind" value="previous"><button type="submit">Test replay rejection (revokes token family)</button></form>';
+        }
+        if ($reuseResult === 'rejected' && is_string($_SESSION['oidc_refresh_token'] ?? null)) {
+            $refreshForm .= '<form method="post" action="/refresh"><input type="hidden" name="csrf_token" value="'
+                . $escape($csrfToken) . '"><input type="hidden" name="token_kind" value="confirm"><button type="submit">Confirm token-family revocation</button></form>';
+        }
     }
     $status = $remotelySignedOut
         ? '<p>The provider ended this RP session through Back-Channel Logout.</p>'
         : (isset($_SESSION['oidc_interop_success']) ? '<p>Previous login completed successfully in this browser session.</p>' : '');
     $respond('Independent OIDC relying-party test client', $status
         . $refreshStatus
+        . $reuseStatus
         . $refreshForm
         . '<p>This application uses <code>jumbojett/openid-connect-php</code>, independently of the DarkSide OIDC Provider library.</p>'
         . '<ul>'

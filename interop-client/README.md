@@ -166,7 +166,11 @@ subject.
 When the provider returns a refresh token for the approved `offline_access` scope, the result page
 shows **Redeem refresh token**. Click it once to redeem the token; the page reports whether an access
 token was received and the refresh token rotated. Token values remain server-side and are never shown.
-The automated security probes cover rotation, reuse rejection and refresh-token family revocation.
+After a successful redemption, **Test replay rejection (revokes token family)** submits the spent token.
+Expected: the provider returns `invalid_grant` and the page offers **Confirm token-family revocation**.
+Click that second action to submit the replacement token; expected: it too returns `invalid_grant`,
+confirming family revocation. This deliberately invalidates the refresh-token family, so sign in again
+afterward to continue testing. These are interactive browser checks, not automated security probes.
 
 ## ID Token claim-validation diagnostics
 
