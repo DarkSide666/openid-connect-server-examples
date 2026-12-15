@@ -92,11 +92,19 @@ try {
         };
         try {
             $metadata = $fetchJson($config->providerIssuer . '/.well-known/openid-configuration');
+            $issuerParts = parse_url($config->providerIssuer);
+            $jwksUri = $metadata['jwks_uri'] ?? null;
+            $jwksParts = is_string($jwksUri) ? parse_url($jwksUri) : false;
             if (($metadata['issuer'] ?? null) !== $config->providerIssuer
-                || ($metadata['jwks_uri'] ?? null) !== $config->providerIssuer . '/jwks') {
+                || !is_array($issuerParts) || !is_array($jwksParts)
+                || strtolower((string) ($jwksParts['scheme'] ?? '')) !== strtolower((string) ($issuerParts['scheme'] ?? ''))
+                || strtolower((string) ($jwksParts['host'] ?? '')) !== strtolower((string) ($issuerParts['host'] ?? ''))
+                || ($jwksParts['port'] ?? null) !== ($issuerParts['port'] ?? null)
+                || isset($jwksParts['user']) || isset($jwksParts['pass'])
+                || isset($jwksParts['query']) || isset($jwksParts['fragment'])) {
                 throw new RuntimeException('Provider discovery does not match the configured issuer.');
             }
-            $jwks = $fetchJson($metadata['jwks_uri']);
+            $jwks = $fetchJson($jwksUri);
             $keys = [];
             foreach ($jwks['keys'] ?? [] as $jwk) {
                 if (is_array($jwk) && ($jwk['alg'] ?? null) === 'RS256' && is_string($jwk['kid'] ?? null)) {
