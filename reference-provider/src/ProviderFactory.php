@@ -27,7 +27,8 @@ use DarkSide\OpenIdConnectServer\Registration\ClientRegistrationService;
 use DarkSide\OidcReferenceProvider\Logout\HttpBackChannelLogoutDelivery;
 use DarkSide\OidcReferenceProvider\Registration\ReferenceClientRegistrationPolicy;
 use DarkSide\OidcReferenceProvider\Storage\DynamicClientState;
-use DarkSide\OpenIdConnectServer\Transaction\OidcSessionIdProviderInterface;
+use DateTimeImmutable;
+use DarkSide\OpenIdConnectServer\Transaction\OidcAuthorizationContextProviderInterface;
 use League\OAuth2\Server\RequestTypes\AuthorizationRequestInterface;
 use DarkSide\OpenIdConnectServer\Token\IdTokenIssuer;
 use DarkSide\OpenIdConnectServer\Transaction\OidcRequestContext;
@@ -195,11 +196,19 @@ final readonly class ProviderFactory
                 new DateInterval('PT5M'),
                 $contextProvider,
                 true,
-                new class () implements OidcSessionIdProviderInterface {
+                new class () implements OidcAuthorizationContextProviderInterface {
                     public function sessionId(AuthorizationRequestInterface $authorizationRequest): ?string
                     {
                         $sessionId = session_id();
                         return is_string($sessionId) && $sessionId !== '' ? $sessionId : null;
+                    }
+
+                    public function authenticationTime(AuthorizationRequestInterface $authorizationRequest): ?DateTimeImmutable
+                    {
+                        $timestamp = $_SESSION['oidc_auth_time'] ?? null;
+                        return is_int($timestamp) && $timestamp > 0
+                            ? (new DateTimeImmutable())->setTimestamp($timestamp)
+                            : null;
                     }
                 },
             ),

@@ -158,6 +158,7 @@ $app->post('/authorize', static function ($request, $response) use ($services, $
 
     session_regenerate_id(true);
     $_SESSION['oidc_sid'] = session_id();
+    $_SESSION['oidc_auth_time'] = time();
     $_SESSION['oidc_subject'] = 'reference-user-subject-001';
     $services['authenticationTimeStore']->recordSuccessfulLogin();
     $authorizationRequest->setUser(new User('reference-user-001'));
