@@ -326,6 +326,42 @@ try {
         exit;
     }
 
+    if ($path === '/key-rotation/prepare') {
+        if (($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'POST') {
+            $respond('Method not allowed', '<p>Key-rotation preparation requires POST.</p>', 405);
+        }
+        $submittedCsrf = $_POST['csrf_token'] ?? null;
+        $expectedCsrf = $_SESSION['key_rotation_csrf_token'] ?? null;
+        $idToken = $_SESSION['oidc_id_token'] ?? null;
+        $keyId = $_SESSION['oidc_id_token_kid'] ?? null;
+        $expiresAt = $_SESSION['oidc_id_token_exp'] ?? null;
+        if (!is_string($submittedCsrf) || !is_string($expectedCsrf) || !hash_equals($expectedCsrf, $submittedCsrf)
+            || !is_string($idToken) || $idToken === '' || !is_string($keyId) || !is_int($expiresAt) || $expiresAt <= time()) {
+            $respond('Unable to prepare rotation test', '<p>Complete a fresh OIDC login before saving a token for the rotation check.</p>', 400);
+        }
+
+        $stateDirectory = dirname(__DIR__) . '/var';
+        if (!is_dir($stateDirectory) && !mkdir($stateDirectory, 0700, true) && !is_dir($stateDirectory)) {
+            throw new RuntimeException('Unable to create the local key-rotation state directory.');
+        }
+        $state = [
+            'issuer' => $config->providerIssuer,
+            'client_id' => $config->clientId,
+            'old_kid' => $keyId,
+            'id_token' => $idToken,
+            'expires_at' => $expiresAt,
+            'prepared_at' => time(),
+        ];
+        $statePath = $stateDirectory . '/key-rotation-state.json';
+        if (file_put_contents($statePath, json_encode($state, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES), LOCK_EX) === false) {
+            throw new RuntimeException('Unable to save the temporary key-rotation state.');
+        }
+        @chmod($statePath, 0600);
+        unset($_SESSION['key_rotation_csrf_token']);
+        $respond('Rotation test prepared', '<p>The verified ID Token was saved locally for the rotation check. It expires at '
+            . $escape(gmdate('Y-m-d H:i:s', $expiresAt) . ' UTC') . '.</p><p><a href="/">Return to the test client</a></p>');
+    }
+
     if ($path === '/login' || $path === '/callback') {
         $oidc = new DiagnosticOpenIDConnectClient($config->providerIssuer, $config->clientId, $config->clientSecret);
         $oidc->setRedirectURL($config->redirectUri);
@@ -390,6 +426,10 @@ try {
         ];
         $_SESSION['oidc_interop_success'] = true;
         $_SESSION['oidc_id_token'] = $idToken;
+        $_SESSION['oidc_id_token_kid'] = $header->kid;
+        $_SESSION['oidc_id_token_exp'] = $claims->exp;
+        $rotationCsrfToken = bin2hex(random_bytes(32));
+        $_SESSION['key_rotation_csrf_token'] = $rotationCsrfToken;
         $_SESSION['oidc_subject'] = $claims->sub;
         $_SESSION['oidc_sid'] = is_string($claims->sid ?? null) ? $claims->sid : null;
         $refreshToken = $oidc->getRefreshToken();
@@ -405,7 +445,9 @@ try {
             unset($_SESSION['oidc_refresh_token'], $_SESSION['oidc_previous_refresh_token'], $_SESSION['refresh_csrf_token']);
         }
         $json = json_encode($result, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
-        $respond('OIDC interoperability successful', '<p>The independent relying-party library completed the Authorization Code flow, validated the ID Token signature and claims, and retrieved matching UserInfo.</p><pre>' . $escape($json) . '</pre>' . $refreshForm . '<p><a href="/logout">Clear client session</a></p>');
+        $rotationForm = '<form method="post" action="/key-rotation/prepare"><input type="hidden" name="csrf_token" value="'
+            . $escape($rotationCsrfToken) . '"><button type="submit">Save this ID Token for key-rotation testing</button></form>';
+        $respond('OIDC interoperability successful', '<p>The independent relying-party library completed the Authorization Code flow, validated the ID Token signature and claims, and retrieved matching UserInfo.</p><pre>' . $escape($json) . '</pre>' . $refreshForm . $rotationForm . '<p><a href="/logout">Clear client session</a></p>');
     }
 
     if ($path !== '/') {

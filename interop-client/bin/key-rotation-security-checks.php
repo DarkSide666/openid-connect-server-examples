@@ -14,12 +14,10 @@ if (!in_array($mode, ['prepare', 'verify'], true)) {
 }
 
 $config = Config::fromEnvironment();
-$username = trim((string) getenv('OIDC_INTEROP_TEST_USERNAME'));
-$password = (string) getenv('OIDC_INTEROP_TEST_PASSWORD');
 $oldKid = trim((string) getenv('OIDC_INTEROP_ROTATION_OLD_KID'));
 $newKid = trim((string) getenv('OIDC_INTEROP_ROTATION_NEW_KID'));
-if ($username === '' || $password === '' || $oldKid === '' || $newKid === '') {
-    fwrite(STDERR, "Set OIDC_INTEROP_TEST_USERNAME, OIDC_INTEROP_TEST_PASSWORD, OIDC_INTEROP_ROTATION_OLD_KID and OIDC_INTEROP_ROTATION_NEW_KID in interop-client/.env.\n");
+if ($oldKid === '' || $newKid === '') {
+    fwrite(STDERR, "Set OIDC_INTEROP_ROTATION_OLD_KID and OIDC_INTEROP_ROTATION_NEW_KID in interop-client/.env.\n");
     exit(2);
 }
 if ($oldKid === $newKid) {
@@ -204,69 +202,6 @@ $loadProviderKeys = static function () use ($http, $config): array {
     return ['discovery' => $discovery, 'jwks' => $jwks];
 };
 
-/** @return array{code: string, verifier: string} */
-$createAuthorizationCode = static function (string $authorizationEndpoint) use ($http, $config, $username, $password): array {
-    $base64Url = static fn (string $value): string => rtrim(strtr(base64_encode($value), '+/', '-_'), '=');
-    $verifier = $base64Url(random_bytes(32));
-    $challenge = $base64Url(hash('sha256', $verifier, true));
-    $query = http_build_query([
-        'client_id' => $config->clientId,
-        'response_type' => 'code',
-        'redirect_uri' => $config->redirectUri,
-        'scope' => 'openid profile email',
-        'state' => bin2hex(random_bytes(16)),
-        'nonce' => bin2hex(random_bytes(16)),
-        'code_challenge' => $challenge,
-        'code_challenge_method' => 'S256',
-    ], '', '&', PHP_QUERY_RFC3986);
-    $page = $http('GET', $authorizationEndpoint . '?' . $query, ['Accept: text/html']);
-    if ($page['status'] !== 200 || !preg_match('/name="csrf_token"\s+value="([a-f0-9]+)"/i', $page['body'], $match)
-        || !isset($page['headers']['set-cookie'])) {
-        throw new RuntimeException('Unable to initialize provider login form.');
-    }
-    $cookie = explode(';', $page['headers']['set-cookie'], 2)[0];
-    $login = $http('POST', $authorizationEndpoint, [
-        'Accept: text/html',
-        'Content-Type: application/x-www-form-urlencoded',
-        'Cookie: ' . $cookie,
-    ], http_build_query([
-        'csrf_token' => $match[1],
-        'username' => $username,
-        'password' => $password,
-        'approve' => '1',
-    ], '', '&', PHP_QUERY_RFC3986));
-    $location = $login['headers']['location'] ?? '';
-    $parts = parse_url($location);
-    parse_str(is_array($parts) ? (string) ($parts['query'] ?? '') : '', $queryValues);
-    $code = $queryValues['code'] ?? null;
-    if ($login['status'] !== 302 || !is_string($code) || $code === '') {
-        throw new RuntimeException('Provider did not issue an authorization code.');
-    }
-
-    return ['code' => $code, 'verifier' => $verifier];
-};
-
-/** @return array<string, mixed> */
-$redeem = static function (array $transaction, string $tokenEndpoint) use ($http, $config): array {
-    $headers = [
-        'Accept: application/json',
-        'Content-Type: application/x-www-form-urlencoded',
-        'Authorization: Basic ' . base64_encode($config->clientId . ':' . $config->clientSecret),
-    ];
-    $response = $http('POST', $tokenEndpoint, $headers, http_build_query([
-        'grant_type' => 'authorization_code',
-        'code' => $transaction['code'],
-        'redirect_uri' => $config->redirectUri,
-        'code_verifier' => $transaction['verifier'],
-    ], '', '&', PHP_QUERY_RFC3986));
-    $payload = json_decode($response['body'], true);
-    if ($response['status'] !== 200 || !is_array($payload) || !is_string($payload['id_token'] ?? null)) {
-        throw new RuntimeException('Authorization-code exchange did not return a valid ID Token.');
-    }
-
-    return $payload;
-};
-
 $stateDirectory = __DIR__ . '/../var';
 $statePath = $stateDirectory . '/key-rotation-state.json';
 $checks = [];
@@ -277,6 +212,17 @@ $record = static function (string $name, bool $passed, string $detail) use (&$ch
 try {
     if ($mode === 'prepare') {
         $provider = $loadProviderKeys();
+        if (!is_file($statePath)) {
+            throw new RuntimeException('Complete a browser login at the interop client and save its verified ID Token for rotation testing first.');
+        }
+        $state = json_decode((string) file_get_contents($statePath), true);
+        if (!is_array($state) || ($state['issuer'] ?? null) !== $config->providerIssuer
+            || ($state['client_id'] ?? null) !== $config->clientId
+            || ($state['old_kid'] ?? null) !== $oldKid
+            || !is_string($state['id_token'] ?? null)
+            || !is_int($state['expires_at'] ?? null) || $state['expires_at'] <= time()) {
+            throw new RuntimeException('The browser-saved rotation state does not match the issuer/client/old key or has expired.');
+        }
         $published = $provider['jwks']['keys'];
         $activeKid = is_array($published[0] ?? null) ? ($published[0]['kid'] ?? null) : null;
         $record('Provider currently publishes the expected old key as active', is_string($activeKid) && hash_equals($oldKid, $activeKid), 'expected old kid ' . $oldKid . '; active kid ' . (is_string($activeKid) ? $activeKid : 'missing'));
@@ -284,9 +230,7 @@ try {
             throw new RuntimeException('The provider is not currently using the configured old signing key; do not prepare against an unexpected key.');
         }
 
-        $transaction = $createAuthorizationCode($provider['discovery']['authorization_endpoint']);
-        $tokens = $redeem($transaction, $provider['discovery']['token_endpoint']);
-        $jwt = $parseJwt($tokens['id_token']);
+        $jwt = $parseJwt($state['id_token']);
         $tokenKid = $jwt['header']['kid'];
         $signatureValid = is_string($tokenKid) && hash_equals($oldKid, $tokenKid)
             && $verifyJwt($jwt, $provider['jwks'], $config->providerIssuer, $config->clientId);
@@ -295,22 +239,7 @@ try {
             throw new RuntimeException('The pre-rotation ID Token could not be verified with the old JWKS.');
         }
 
-        if (!is_dir($stateDirectory) && !mkdir($stateDirectory, 0700, true) && !is_dir($stateDirectory)) {
-            throw new RuntimeException('Unable to create the interop-client/var state directory.');
-        }
-        $state = [
-            'issuer' => $config->providerIssuer,
-            'client_id' => $config->clientId,
-            'old_kid' => $oldKid,
-            'id_token' => $tokens['id_token'],
-            'expires_at' => $jwt['claims']['exp'] ?? null,
-            'prepared_at' => time(),
-        ];
-        if (!is_int($state['expires_at']) || file_put_contents($statePath, json_encode($state, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES), LOCK_EX) === false) {
-            throw new RuntimeException('Unable to persist the temporary pre-rotation ID Token state.');
-        }
-        @chmod($statePath, 0600);
-        $record('Temporary pre-rotation token state saved locally', true, 'state file: interop-client/var/key-rotation-state.json; expires at ' . gmdate('c', $state['expires_at']));
+        $record('Temporary pre-rotation token state is present locally', true, 'state file: interop-client/var/key-rotation-state.json; expires at ' . gmdate('c', $state['expires_at']));
     } else {
         if (!is_file($statePath)) {
             throw new RuntimeException('No pre-rotation state found. Run composer security-checks:rotation:prepare before changing the provider key.');
@@ -343,15 +272,7 @@ try {
             && $verifyJwt($oldJwt, $provider['jwks'], $config->providerIssuer, $config->clientId);
         $record('Previously issued ID Token remains verifiable with the rotated JWKS', $oldValid, 'old token kid ' . $oldKid . '; token still unexpired: yes');
 
-        $transaction = $createAuthorizationCode($provider['discovery']['authorization_endpoint']);
-        $tokens = $redeem($transaction, $provider['discovery']['token_endpoint']);
-        $newJwt = $parseJwt($tokens['id_token']);
-        $issuedKid = $newJwt['header']['kid'] ?? null;
-        $newValid = is_string($issuedKid) && hash_equals($newKid, $issuedKid)
-            && $verifyJwt($newJwt, $provider['jwks'], $config->providerIssuer, $config->clientId);
-        $record('New authorization flow issues an ID Token signed by the new key', $newValid, 'expected kid ' . $newKid . '; issued kid ' . (is_string($issuedKid) ? $issuedKid : 'missing'));
-
-        if ($oldValid && $newValid) {
+        if ($oldValid) {
             if (!unlink($statePath)) {
                 fwrite(STDERR, "WARNING: rotation state could not be deleted; remove interop-client/var/key-rotation-state.json manually.\n");
             }

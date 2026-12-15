@@ -3,15 +3,16 @@
 This procedure exercises signing-key rotation against the live, test-only reference provider over
 verified HTTPS. It is not a production key-management procedure.
 
-The test has two commands because the provider must issue one ID Token before rotation and another
-after rotation:
+The test uses one ID Token issued before rotation, followed by a fresh browser login after rotation:
 
-1. `prepare` obtains an ID Token signed by the current key, verifies it against the current JWKS,
-   and saves that short-lived test token in a private local state file.
-2. The operator rotates the provider to a new key while retaining the old **public** key in JWKS.
-3. `verify` checks the retained old key, verifies the previously issued ID Token against the new
-   JWKS, obtains a new authorization code/token transaction, and verifies that the new ID Token is
-   signed by the new active key.
+1. Complete a browser login with the independent interop client while the old key is active, then
+   choose **Save this ID Token for key-rotation testing**. The client library has already verified
+   the token's signature and OIDC claims.
+2. `prepare` verifies that saved token against the currently active old key and current JWKS.
+3. The operator rotates the provider to a new key while retaining the old **public** key in JWKS.
+4. `verify` checks that the new key is active, both public keys are published, and the saved old
+   token still verifies against the rotated JWKS.
+5. Complete another browser login and confirm the independent RP reports the new key ID.
 
 The test-only state file is `interop-client/var/key-rotation-state.json`. It contains a temporary
 ID Token and is automatically deleted after a successful verification. The directory is ignored by
@@ -42,7 +43,12 @@ provider configuration, that ID is `reference-rs256-2026`.
 
 Restart Apache after changing the provider `.env` so the new lifetime setting is loaded.
 
-## 2. Prepare before rotation
+## 2. Save and prepare a token before rotation
+
+Open `https://oidc-client.loc/` in the browser, complete a successful OIDC login while the old key
+is active, and click **Save this ID Token for key-rotation testing**. The ID Token is written to the
+ignored local state file described above. It is a bearer credential; keep the file private and do
+not commit or share it.
 
 From `interop-client/` run:
 
@@ -53,9 +59,8 @@ composer security-checks:rotation:prepare
 Expected checks:
 
 - the old key is currently the active key;
-- a fresh authorization transaction produces an ID Token signed by that key;
-- the ID Token signature, issuer, audience and expiration validate against the current JWKS;
-- the temporary local state file is saved.
+- the saved browser ID Token is signed by the active old key;
+- its signature, issuer, audience and expiration validate against the current JWKS.
 
 Do not rotate if preparation fails.
 
@@ -113,9 +118,7 @@ Expected checks:
 - the new public key is published;
 - no private RSA parameters are published;
 - the pre-rotation ID Token remains unexpired and its signature validates against the rotated JWKS
-  using the retained old public key;
-- a new authorization transaction produces an ID Token signed by the new key and its signature,
-  issuer, audience and expiration validate against the new JWKS.
+  using the retained old public key.
 
 The temporary state file is deleted after successful verification. If the old token expires before
 verification, restore the old active-key configuration, restart Apache, run `prepare` again, then
@@ -127,9 +130,10 @@ After the automated checks pass, open:
 
 `https://oidc-client.loc/`
 
-Start a new login. The independent `jumbojett/openid-connect-php` RP should complete the flow and
-display `key_id: reference-rs256-2027`. This is an additional real browser-based check that the
-independent RP can refresh/use the rotated JWKS and validate a newly issued ID Token.
+Start a new login. If the provider asks for consent, approve the same previously reviewed scopes.
+The independent `jumbojett/openid-connect-php` RP should complete the flow and display
+`key_id: reference-rs256-2027`. This verifies that the independent RP can use the rotated JWKS and
+validate a newly issued ID Token.
 
 ## 7. Retire the old public key after the overlap period
 
