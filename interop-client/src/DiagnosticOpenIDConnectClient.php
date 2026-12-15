@@ -26,6 +26,11 @@ final class DiagnosticOpenIDConnectClient extends OpenIDConnectClient
         $endpoint = $this->getProviderConfigValue('end_session_endpoint');
         return is_string($endpoint) && $endpoint !== '' ? $endpoint : null;
     }
+    public function tokenEndpoint(): ?string
+    {
+        $endpoint = $this->getProviderConfigValue('token_endpoint');
+        return is_string($endpoint) && $endpoint !== '' ? $endpoint : null;
+    }
 
     protected function verifyJWTClaims($claims, ?string $accessToken = null): bool
     {

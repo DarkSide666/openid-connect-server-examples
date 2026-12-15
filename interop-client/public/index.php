@@ -27,6 +27,14 @@ header('X-Content-Type-Options: nosniff');
 header('Referrer-Policy: no-referrer');
 header('X-Frame-Options: DENY');
 
+$codeChallengeMethod = 'S256';
+$scopes = ['profile', 'email'];
+
+$allowOfflineAccess = true;
+if ($allowOfflineAccess) {
+    $scopes[] = 'offline_access';
+}
+
 $escape = static fn (string $value): string => htmlspecialchars($value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
 $oidc = null;
 $respond = static function (string $title, string $content, int $status = 200) use ($escape): never {
@@ -107,6 +115,7 @@ try {
     }
 
     if ($path === '/logout') {
+        unset($_SESSION['oidc_refresh_token'], $_SESSION['refresh_csrf_token']);
         $idToken = $_SESSION['oidc_id_token'] ?? null;
         if (!is_string($idToken) || $idToken === '') {
             $respond('Already signed out', '<p>No OpenID Provider session is stored in this RP session.</p><p><a href="/">Return to the test client</a></p>');
@@ -146,11 +155,147 @@ try {
         $respond('Signed out', '<p>The OpenID Provider and relying-party test sessions have been cleared.</p><p><a href="/">Return to the test client</a></p>');
     }
 
+    if ($path === '/refresh') {
+        if (($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'POST') {
+            $respond('Method not allowed', '<p>Refresh token redemption requires POST.</p>', 405);
+        }
+        $submittedCsrf = $_POST['csrf_token'] ?? null;
+        $expectedCsrf = $_SESSION['refresh_csrf_token'] ?? null;
+        if (!is_string($submittedCsrf) || !is_string($expectedCsrf) || !hash_equals($expectedCsrf, $submittedCsrf)) {
+            $respond('Invalid request', '<p>The refresh request could not be verified.</p>', 400);
+        }
+        $refreshToken = $_SESSION['oidc_refresh_token'] ?? null;
+        if (!is_string($refreshToken) || $refreshToken === '') {
+            $respond('No refresh token', '<p>Complete an OIDC login with offline_access consent first.</p><p><a href="/">Return</a></p>', 400);
+        }
+
+        $refreshClient = new DiagnosticOpenIDConnectClient($config->providerIssuer, $config->clientId, $config->clientSecret);
+        if ($config->caBundle !== null) {
+            $refreshClient->setCertPath($config->caBundle);
+        }
+        $tokenEndpoint = $refreshClient->tokenEndpoint();
+        if ($tokenEndpoint === null) {
+            throw new RuntimeException('Provider discovery does not advertise a token endpoint.');
+        }
+
+        $redirectLocation = null;
+        $handle = curl_init($tokenEndpoint);
+        if ($handle === false) {
+            throw new RuntimeException('Unable to initialize the refresh request.');
+        }
+        $curlOptions = [
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_CONNECTTIMEOUT => 5,
+            CURLOPT_TIMEOUT => 15,
+            CURLOPT_FOLLOWLOCATION => false,
+            CURLOPT_POST => true,
+            CURLOPT_POSTFIELDS => http_build_query([
+                'grant_type' => 'refresh_token',
+                'refresh_token' => $refreshToken,
+            ], '', '&', PHP_QUERY_RFC3986),
+            CURLOPT_HTTPHEADER => [
+                'Accept: application/json',
+                'Content-Type: application/x-www-form-urlencoded',
+                'Authorization: Basic ' . base64_encode(urlencode($config->clientId) . ':' . urlencode($config->clientSecret)),
+            ],
+            CURLOPT_HEADERFUNCTION => static function ($curl, string $line) use (&$redirectLocation): int {
+                if (stripos($line, 'Location:') === 0) {
+                    $redirectLocation = trim(substr($line, strlen('Location:')));
+                }
+                return strlen($line);
+            },
+        ];
+        if ($config->caBundle !== null) {
+            $curlOptions[CURLOPT_CAINFO] = $config->caBundle;
+        }
+        curl_setopt_array($handle, $curlOptions);
+        $responseBody = curl_exec($handle);
+        $responseCode = (int) curl_getinfo($handle, CURLINFO_RESPONSE_CODE);
+        $responseContentType = curl_getinfo($handle, CURLINFO_CONTENT_TYPE);
+        $curlErrorNumber = curl_errno($handle);
+        curl_close($handle);
+        if (!is_string($responseBody)) {
+            throw new RuntimeException('Refresh request failed with cURL error ' . $curlErrorNumber . '.');
+        }
+        if ($responseCode >= 300 && $responseCode < 400) {
+            unset($_SESSION['oidc_refresh_token'], $_SESSION['refresh_csrf_token']);
+            $safeLocation = 'not provided';
+            if (is_string($redirectLocation)) {
+                $locationParts = parse_url($redirectLocation);
+                if (is_array($locationParts)) {
+                    $safeLocation = (isset($locationParts['scheme'], $locationParts['host'])
+                            ? $locationParts['scheme'] . '://' . $locationParts['host']
+                            : '') . ($locationParts['path'] ?? '/');
+                }
+            }
+            throw new RuntimeException('Refresh endpoint redirected the POST with HTTP ' . $responseCode
+                . ' to ' . $safeLocation . '. Review provider or virtual-host routing, then sign in again.');
+        }
+        $tokenResponse = json_decode($responseBody);
+        if (is_object($tokenResponse) && is_string($tokenResponse->error ?? null)) {
+            unset($_SESSION['oidc_refresh_token'], $_SESSION['refresh_csrf_token']);
+            $errorDescription = is_string($tokenResponse->error_description ?? null)
+                ? ': ' . $tokenResponse->error_description
+                : '';
+            throw new RuntimeException('Refresh endpoint returned HTTP ' . $responseCode
+                . ' with OAuth error ' . $tokenResponse->error . $errorDescription . ' Sign in again before another attempt.');
+        }
+
+        $replacementRefreshToken = is_object($tokenResponse) ? ($tokenResponse->refresh_token ?? null) : null;
+        $accessToken = is_object($tokenResponse) ? ($tokenResponse->access_token ?? null) : null;
+        if (!is_string($replacementRefreshToken) || $replacementRefreshToken === '' || !is_string($accessToken) || $accessToken === '') {
+            unset($_SESSION['oidc_refresh_token'], $_SESSION['refresh_csrf_token']);
+            $missingFields = [];
+            if (!is_string($accessToken) || $accessToken === '') {
+                $missingFields[] = 'access_token';
+            }
+            if (!is_string($replacementRefreshToken) || $replacementRefreshToken === '') {
+                $missingFields[] = 'rotated refresh_token';
+            }
+            $responseShape = is_object($tokenResponse)
+                ? 'JSON fields: ' . implode(', ', array_keys(get_object_vars($tokenResponse)))
+                : 'response was not a JSON object; content type: ' . ($responseContentType ?? 'unknown');
+            if (!is_object($tokenResponse) && is_string($responseBody) && str_contains((string) $responseContentType, 'text/html')) {
+                $htmlDetails = [];
+                foreach (['title', 'h1', 'p'] as $tag) {
+                    if (preg_match('/<' . $tag . '\\b[^>]*>(.*?)<\\/' . $tag . '>/is', $responseBody, $match) === 1) {
+                        $detail = trim(html_entity_decode(strip_tags($match[1]), ENT_QUOTES | ENT_HTML5, 'UTF-8'));
+                        $detail = str_replace([$refreshToken, $config->clientSecret], '[redacted]', $detail);
+                        if ($detail !== '') {
+                            $htmlDetails[] = substr($detail, 0, 240);
+                        }
+                    }
+                    if (count($htmlDetails) >= 2) {
+                        break;
+                    }
+                }
+                if ($htmlDetails !== []) {
+                    $responseShape .= '; page says: ' . implode(' — ', $htmlDetails);
+                }
+            }
+            throw new RuntimeException('Refresh endpoint returned HTTP ' . $responseCode
+                . ' without ' . implode(' and ', $missingFields) . '. ' . $responseShape
+                . '. Sign in again before another attempt.');
+        }
+
+        $_SESSION['oidc_refresh_token'] = $replacementRefreshToken;
+        $_SESSION['refresh_csrf_token'] = bin2hex(random_bytes(32));
+        $_SESSION['refresh_result'] = [
+            'access_token_received' => true,
+            'refresh_token_rotated' => !hash_equals($refreshToken, $replacementRefreshToken),
+        ];
+        header('Location: /', true, 303);
+        exit;
+    }
+
     if ($path === '/login' || $path === '/callback') {
         $oidc = new DiagnosticOpenIDConnectClient($config->providerIssuer, $config->clientId, $config->clientSecret);
         $oidc->setRedirectURL($config->redirectUri);
-        $oidc->setCodeChallengeMethod('S256');
-        $oidc->addScope(['profile', 'email']);
+        $oidc->setCodeChallengeMethod($codeChallengeMethod);
+        $oidc->addScope($scopes);
+        if ($allowOfflineAccess) {
+            $oidc->addAuthParam(['prompt' => 'consent']);
+        }
         if ($config->caBundle !== null) {
             $oidc->setCertPath($config->caBundle);
         }
@@ -201,7 +346,7 @@ try {
             'id_token_algorithm' => $header->alg,
             'key_id' => $header->kid,
             'nonce_present_and_validated_by_client_library' => true,
-            'pkce_method_requested' => 'S256',
+            'pkce_method_requested' => $codeChallengeMethod,
             'userinfo_subject_matches_id_token' => true,
             'userinfo' => get_object_vars($userInfo),
         ];
@@ -209,8 +354,19 @@ try {
         $_SESSION['oidc_id_token'] = $idToken;
         $_SESSION['oidc_subject'] = $claims->sub;
         $_SESSION['oidc_sid'] = is_string($claims->sid ?? null) ? $claims->sid : null;
+        $refreshToken = $oidc->getRefreshToken();
+        $refreshForm = '';
+        if (is_string($refreshToken) && $refreshToken !== '') {
+            $_SESSION['oidc_refresh_token'] = $refreshToken;
+            $csrfToken = bin2hex(random_bytes(32));
+            $_SESSION['refresh_csrf_token'] = $csrfToken;
+            $refreshForm = '<form method="post" action="/refresh"><input type="hidden" name="csrf_token" value="'
+                . $escape($csrfToken) . '"><button type="submit">Redeem refresh token</button></form>';
+        } else {
+            unset($_SESSION['oidc_refresh_token'], $_SESSION['refresh_csrf_token']);
+        }
         $json = json_encode($result, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
-        $respond('OIDC interoperability successful', '<p>The independent relying-party library completed the Authorization Code flow, validated the ID Token signature and claims, and retrieved matching UserInfo.</p><pre>' . $escape($json) . '</pre><p><a href="/logout">Clear client session</a></p>');
+        $respond('OIDC interoperability successful', '<p>The independent relying-party library completed the Authorization Code flow, validated the ID Token signature and claims, and retrieved matching UserInfo.</p><pre>' . $escape($json) . '</pre>' . $refreshForm . '<p><a href="/logout">Clear client session</a></p>');
     }
 
     if ($path !== '/') {
@@ -226,13 +382,37 @@ try {
     if ($remotelySignedOut) {
         $_SESSION = [];
     }
+    $refreshResult = $_SESSION['refresh_result'] ?? null;
+    unset($_SESSION['refresh_result']);
+    $refreshStatus = is_array($refreshResult)
+        ? '<p>Refresh token redeemed. Access token received: <strong>yes</strong>; refresh token rotated: <strong>'
+            . (!empty($refreshResult['refresh_token_rotated']) ? 'yes' : 'no') . '</strong>.</p>'
+        : '';
+    $refreshForm = '';
+    if (!$remotelySignedOut && is_string($_SESSION['oidc_refresh_token'] ?? null)) {
+        $csrfToken = $_SESSION['refresh_csrf_token'] ?? null;
+        if (!is_string($csrfToken) || $csrfToken === '') {
+            $csrfToken = bin2hex(random_bytes(32));
+            $_SESSION['refresh_csrf_token'] = $csrfToken;
+        }
+        $refreshForm = '<form method="post" action="/refresh"><input type="hidden" name="csrf_token" value="'
+            . $escape($csrfToken) . '"><button type="submit">Redeem refresh token</button></form>';
+    }
     $status = $remotelySignedOut
         ? '<p>The provider ended this RP session through Back-Channel Logout.</p>'
         : (isset($_SESSION['oidc_interop_success']) ? '<p>Previous login completed successfully in this browser session.</p>' : '');
     $respond('Independent OIDC relying-party test client', $status
+        . $refreshStatus
+        . $refreshForm
         . '<p>This application uses <code>jumbojett/openid-connect-php</code>, independently of the DarkSide OIDC Provider library.</p>'
-        . '<ul><li>Provider issuer: <code>' . $issuer . '</code></li><li>Registered redirect URI: <code>' . $redirect . '</code></li>'
-        . '<li>Flow: Authorization Code</li><li>PKCE: S256</li><li>Scopes: openid profile email</li><li>Client authentication: client_secret_basic</li></ul>'
+        . '<ul>'
+        . '<li>Provider issuer: <code>' . $issuer . '</code></li>'
+        . '<li>Registered redirect URI: <code>' . $redirect . '</code></li>'
+        . '<li>Flow: Authorization Code</li>'
+        . '<li>PKCE: ' . $codeChallengeMethod . '</li>'
+        . '<li>Scopes: openid ' . implode(' ', $scopes) . '</li>'
+        . '<li>Client authentication: client_secret_basic</li>'
+        . '</ul>'
         . '<p><a class="button" href="/login">Start OIDC login</a></p><p><a href="/health">Client health check</a></p>');
 } catch (Throwable $exception) {
     $details = '';

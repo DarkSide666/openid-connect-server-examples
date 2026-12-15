@@ -163,6 +163,11 @@ A successful result page confirms that the independent RP completed the authoriz
 validated the RS256 ID Token against JWKS and checked the UserInfo subject against the ID Token
 subject.
 
+When the provider returns a refresh token for the approved `offline_access` scope, the result page
+shows **Redeem refresh token**. Click it once to redeem the token; the page reports whether an access
+token was received and the refresh token rotated. Token values remain server-side and are never shown.
+The automated security probes cover rotation, reuse rejection and refresh-token family revocation.
+
 ## ID Token claim-validation diagnostics
 
 If the independent client rejects an ID Token with `Unable to verify JWT claims`, the
